@@ -10,29 +10,35 @@ const SOL = 1_000_000_000n;
 
 // --- tunable configuration (revised between dev grades) ---
 const CFG = {
-  windowSlots: 150, // lookback for crowd statistics
-  coreMinReserveSol: 42, // real SOL reserve a core coin must already hold
-  coreMinTrades: 26, // trades inside the window
-  coreMinBuyers: 15, // distinct buyers inside the window
+  windowSlots: 90, // lookback for crowd statistics
+  // Deep tier: an established curve with a big crowd still climbing.
+  coreMinReserveSol: 50, // real SOL reserve a core coin must already hold
+  coreMinTrades: 24, // trades inside the window
+  coreMinBuyers: 14, // distinct buyers inside the window
   coreMinBuyShare: 0.62, // buy volume share of window volume
-  coreMinClimb: 1.18, // price now vs price at window start
-  coreMaxClimb: 3.2, // already vertical: crowd may be done
-  coreSizeSol: 0.45,
-  fillerMinReserveSol: 9,
-  fillerMinTrades: 13,
-  fillerMinBuyers: 8,
-  fillerMinBuyShare: 0.58,
-  fillerMinClimb: 1.06,
-  fillerMaxClimb: 2.4,
-  fillerSizeSol: 0.085,
-  fillerTargetCoins: 30, // stop filler once this many coins are in play/done
-  takeProfit: 1.38, // mark value / cost
-  stopLoss: 0.8,
-  trailArm: 1.16, // peak ratio that arms the trailing exit
-  trailGiveBack: 0.9, // sell when mark falls to this share of peak
-  maxHoldSlots: 1100, // time stop (~7 minutes of slots)
+  coreMinClimb: 1.35, // price now vs price at window start
+  coreMaxClimb: 2.8, // already vertical: crowd may be done
+  coreSizeSol: 0.5,
+  // Filler tier: smaller, stricter-than-it-looks coins that only top the
+  // book up toward the 20-coin guardrail; capped in size and count.
+  fillerMinReserveSol: 20,
+  fillerMaxReserveSol: 999,
+  fillerMaxAgeSlots: 999999,
+  fillerMinTrades: 24,
+  fillerMinBuyers: 14,
+  fillerMaxBuyers: 999,
+  fillerMinBuyShare: 0.62,
+  fillerMinClimb: 1.35,
+  fillerMaxClimb: 2.8,
+  fillerSizeSol: 0.05,
+  fillerTargetCoins: 30,
+  takeProfit: 1.4,
+  stopLoss: 0.84,
+  trailArm: 1.35, // peak ratio that arms the trailing exit
+  trailGiveBack: 0.82, // sell when mark falls to this share of peak
+  maxHoldSlots: 1500, // time stop
   staleSlots: 260, // no trade on a held coin for this long: leave
-  slippageBps: 900,
+  slippageBps: 400,
   cashFloorSol: 0.6,
 };
 
@@ -140,7 +146,7 @@ function crowdOf(coin: Coin): Crowd | null {
   const climb = startPrice > 0 && coin.lastPrice > 0 ? coin.lastPrice / startPrice : 1;
   const buyShare = buyVol / total;
   const score =
-    buyers.size * 2 + ticks.length * 0.35 + buyShare * 30 + Math.min(climb, 2.5) * 8;
+    Math.min(climb, 2) * 22 + buyShare * 26 + Math.min(buyers.size, 12) * 1.2 + ticks.length * 0.15;
   return { trades: ticks.length, buyers: buyers.size, buyShare, climb, score };
 }
 
@@ -199,6 +205,12 @@ function entryCandidates(state: BotState, batch: Batch, busy: Set<string>): Cand
   const core: Candidate[] = [];
   const filler: Candidate[] = [];
   const coinsInPlay = new Set([...boughtEver, ...state.positions.keys()]).size;
+  // Guardrail pacing: the final window is 6 hours, so if the coin count is
+  // behind pace a few hours in, loosen the filler tier rather than miss the
+  // 20-coin round-trip bar entirely.
+  const elapsed = firstBatchSlot >= 0 ? batch.slot - firstBatchSlot : 0;
+  const behindPace =
+    (elapsed > 20000 && coinsInPlay < 12) || (elapsed > 40000 && coinsInPlay < 18);
   for (const [mint, coin] of coins) {
     if (busy.has(mint) || state.positions.has(mint) || soldEver.has(mint)) continue;
     if (batch.slot - coin.lastTradeSlot > 18) continue;
@@ -222,18 +234,22 @@ function entryCandidates(state: BotState, batch: Batch, busy: Set<string>): Cand
       if (size >= SOL / 8n) core.push({ mint, filler: false, score: crowd.score, sizeLamports: size });
       continue;
     }
+    const youngAge = curve.created_slot !== null ? batch.slot - curve.created_slot : 0;
     const fillerOk =
       coinsInPlay < CFG.fillerTargetCoins &&
-      reserveSol >= CFG.fillerMinReserveSol &&
-      crowd.trades >= CFG.fillerMinTrades &&
-      crowd.buyers >= CFG.fillerMinBuyers &&
-      crowd.buyShare >= CFG.fillerMinBuyShare &&
-      crowd.climb >= CFG.fillerMinClimb &&
+      youngAge <= CFG.fillerMaxAgeSlots &&
+      reserveSol >= (behindPace ? 8 : CFG.fillerMinReserveSol) &&
+      reserveSol <= CFG.fillerMaxReserveSol &&
+      crowd.trades >= (behindPace ? 10 : CFG.fillerMinTrades) &&
+      crowd.buyers >= (behindPace ? 6 : CFG.fillerMinBuyers) &&
+      crowd.buyers <= CFG.fillerMaxBuyers &&
+      crowd.buyShare >= (behindPace ? 0.55 : CFG.fillerMinBuyShare) &&
+      crowd.climb >= (behindPace ? 1.08 : CFG.fillerMinClimb) &&
       crowd.climb <= CFG.fillerMaxClimb;
     if (fillerOk) {
       const want = BigInt(Math.round(CFG.fillerSizeSol * 1e9));
       const size = want < cap ? want : (cap * 95n) / 100n;
-      if (size >= SOL / 20n) filler.push({ mint, filler: true, score: crowd.score, sizeLamports: size });
+      if (size >= SOL / 100n) filler.push({ mint, filler: true, score: crowd.score, sizeLamports: size });
     }
   }
   core.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
